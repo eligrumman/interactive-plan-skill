@@ -1,0 +1,1538 @@
+#!/usr/bin/env python3
+"""Interactive plan review web server with inline commenting and AI replies.
+
+Single-file aiohttp server that renders a markdown plan file with Google Docs-style
+inline commenting. Comments are persisted to a JSON sidecar file. AI replies are
+generated via `claude --print`. Real-time updates via WebSocket. Exposes via
+cloudflared tunnel for mobile access.
+
+Usage: plan-server /path/to/plan.md [--port PORT]
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+try:
+    from aiohttp import web
+except ImportError:
+    print("ERROR: aiohttp is required. Install with: pip install aiohttp")
+    sys.exit(1)
+
+# ── HTML/CSS/JS frontend (embedded) ──────────────────────────────────────────
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Interactive Review</title>
+<style>
+:root {
+  --bg: #1a1b26;
+  --surface: #24283b;
+  --surface2: #2f3347;
+  --border: #3b4261;
+  --text: #c0caf5;
+  --text-muted: #565f89;
+  --accent: #7aa2f7;
+  --accent-dim: #3d59a1;
+  --green: #9ece6a;
+  --orange: #e0af68;
+  --red: #f7768e;
+  --radius: 8px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+  overflow-x: hidden;
+}
+
+/* ── Header ── */
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  backdrop-filter: blur(10px);
+}
+.header h1 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+}
+.status-dot.disconnected { background: var(--red); }
+
+/* ── Filter bar ── */
+.filter-bar {
+  display: flex;
+  gap: 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 20px;
+  position: sticky;
+  top: 45px;
+  z-index: 99;
+}
+.filter-tab {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 14px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  transition: color 0.15s, border-color 0.15s;
+}
+.filter-tab:hover { color: var(--text); }
+.filter-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.filter-count {
+  font-size: 10px;
+  background: var(--surface2);
+  padding: 1px 5px;
+  border-radius: 8px;
+  margin-left: 4px;
+}
+
+/* ── Content ── */
+.content {
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 20px;
+  padding-bottom: 100px;
+}
+
+/* ── Rows ── */
+.row {
+  position: relative;
+  padding: 3px 12px 3px 12px;
+  margin: 0 -12px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.12s;
+  border-left: 3px solid transparent;
+  min-height: 20px;
+}
+.row:hover {
+  background: var(--surface);
+}
+.row.has-comments {
+  border-left-color: var(--accent-dim);
+}
+.row.active {
+  background: var(--surface);
+  border-left-color: var(--accent);
+}
+.row.empty-row {
+  height: 12px;
+  cursor: default;
+}
+.comment-count {
+  position: absolute;
+  right: 6px;
+  top: 3px;
+  background: var(--accent-dim);
+  color: white;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 10px;
+  opacity: 0.7;
+}
+
+/* ── Markdown styling ── */
+.row-content h1 { font-size: 24px; margin: 12px 0 4px; color: var(--accent); }
+.row-content h2 { font-size: 20px; margin: 10px 0 2px; color: var(--accent); }
+.row-content h3 { font-size: 17px; margin: 8px 0 2px; color: var(--accent); }
+.row-content h4, .row-content h5, .row-content h6 { font-size: 15px; margin: 6px 0 2px; color: var(--accent); }
+.row-content p { margin: 2px 0; }
+.row-content ul, .row-content ol { margin: 2px 0; padding-left: 24px; }
+.row-content li { margin: 1px 0; }
+.row-content code {
+  background: var(--surface2);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 0.9em;
+  font-family: 'SF Mono', 'Fira Code', monospace;
+}
+.row-content pre {
+  background: var(--surface2);
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  overflow-x: auto;
+  margin: 2px 0;
+}
+.row-content pre code {
+  background: none;
+  padding: 0;
+}
+.row-content blockquote {
+  border-left: 3px solid var(--accent-dim);
+  padding-left: 12px;
+  color: var(--text-muted);
+  margin: 4px 0;
+}
+.row-content strong { color: #e0e0e0; }
+.row-content a { color: var(--accent); text-decoration: none; }
+.row-content a:hover { text-decoration: underline; }
+
+/* ── Comment panel ── */
+.comment-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin: 4px 0 8px;
+  overflow: hidden;
+  animation: slideIn 0.15s ease-out;
+}
+@keyframes slideIn {
+  from { opacity: 0; max-height: 0; }
+  to { opacity: 1; max-height: 600px; }
+}
+.comment-thread {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 0;
+}
+.comment {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.comment:last-child { border-bottom: none; }
+.comment-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+.comment-author {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.comment-author.ai { color: var(--green); }
+.comment-time {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.comment-text {
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.comment-text code {
+  background: var(--surface2);
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 0.9em;
+}
+.comment-input-area {
+  display: flex;
+  border-top: 1px solid var(--border);
+  background: var(--surface2);
+}
+.comment-input-area textarea {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  padding: 10px 14px;
+  font-size: 14px;
+  font-family: inherit;
+  resize: none;
+  outline: none;
+  min-height: 40px;
+  max-height: 120px;
+}
+.comment-input-area textarea::placeholder { color: var(--text-muted); }
+.comment-input-area button {
+  background: var(--accent);
+  color: var(--bg);
+  border: none;
+  padding: 0 16px;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.comment-input-area button:hover { opacity: 0.85; }
+.comment-input-area button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+/* ── Typing indicator ── */
+.typing {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.typing-dots {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.typing-dots span {
+  width: 6px; height: 6px;
+  background: var(--green);
+  border-radius: 50%;
+  animation: bounce 1.4s infinite;
+}
+.typing-dots span:nth-child(2) { animation-delay: 0.2s; }
+.typing-dots span:nth-child(3) { animation-delay: 0.4s; }
+@keyframes bounce {
+  0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+  40% { transform: scale(1); opacity: 1; }
+}
+.typing-label {
+  font-size: 12px;
+  color: var(--green);
+  margin-left: 8px;
+}
+
+/* ── Delete button ── */
+.comment-delete {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0 4px;
+  opacity: 0.5;
+  transition: opacity 0.15s, color 0.15s;
+}
+.comment-delete:hover {
+  opacity: 1;
+  color: var(--red);
+}
+
+/* ── Apply button on AI comments ── */
+.comment-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.apply-btn {
+  background: var(--green);
+  color: var(--bg);
+  border: none;
+  padding: 4px 14px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.apply-btn:hover { opacity: 0.85; }
+.apply-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.apply-btn.applying {
+  background: var(--orange);
+}
+.resolve-btn {
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  padding: 4px 14px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s, color 0.15s, border-color 0.15s;
+}
+.resolve-btn:hover {
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+.done-tag {
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 0;
+}
+
+/* ── Toast notification ── */
+.toast {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--green);
+  color: var(--bg);
+  padding: 10px 24px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  z-index: 200;
+  animation: toastIn 0.3s ease-out, toastOut 0.3s ease-in 2.7s forwards;
+}
+@keyframes toastIn { from { opacity: 0; transform: translateX(-50%) translateY(20px); } }
+@keyframes toastOut { to { opacity: 0; transform: translateX(-50%) translateY(20px); } }
+
+/* ── Mermaid diagrams ── */
+.mermaid-block {
+  position: relative;
+  padding: 12px;
+  margin: 4px -12px;
+  border-radius: var(--radius);
+  border-left: 3px solid transparent;
+  cursor: default;
+}
+.mermaid-block:hover {
+  background: var(--surface);
+}
+.mermaid-block.has-comments {
+  border-left-color: var(--accent-dim);
+}
+.mermaid-block.active {
+  background: var(--surface);
+  border-left-color: var(--accent);
+}
+.mermaid-render {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0;
+}
+.mermaid-render svg {
+  max-width: 100%;
+  height: auto;
+}
+.mermaid-block text[style*="cursor"] { cursor: pointer; }
+.mermaid-block text[style*="cursor"]:hover {
+  fill: var(--accent) !important;
+  filter: brightness(1.2);
+}
+.mermaid-block .node.has-comments rect,
+.mermaid-block .node.has-comments circle,
+.mermaid-block .node.has-comments polygon {
+  stroke: var(--accent) !important;
+  stroke-width: 2.5px !important;
+}
+.comment-node-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 8px 14px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* ── Responsive ── */
+@media (max-width: 600px) {
+  .content { padding: 12px; }
+  .section { padding: 6px 8px; margin: 2px -8px; }
+  .header { padding: 10px 14px; }
+  .filter-bar { padding: 0 14px; }
+}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1 id="title">Plan Review</h1>
+  <div class="status-dot" id="status" title="Connected"></div>
+</div>
+<div class="filter-bar" id="filterBar">
+  <button class="filter-tab active" data-filter="all" onclick="setFilter('all')">All</button>
+  <button class="filter-tab" data-filter="commented" onclick="setFilter('commented')">Commented<span class="filter-count" id="commentedCount">0</span></button>
+  <button class="filter-tab" data-filter="uncommented" onclick="setFilter('uncommented')">Clean</button>
+</div>
+<div class="content" id="content"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+mermaid.initialize({
+  startOnLoad: false,
+  theme: 'dark',
+  securityLevel: 'loose',
+  themeVariables: {
+    primaryColor: '#3d59a1',
+    primaryTextColor: '#c0caf5',
+    primaryBorderColor: '#7aa2f7',
+    lineColor: '#565f89',
+    secondaryColor: '#24283b',
+    tertiaryColor: '#2f3347',
+    background: '#1a1b26',
+    mainBkg: '#24283b',
+    nodeBorder: '#7aa2f7',
+    clusterBkg: '#2f3347',
+    clusterBorder: '#3b4261',
+    titleColor: '#c0caf5',
+    edgeLabelBackground: '#24283b',
+  },
+});
+
+let mermaidCounter = 0;
+
+const state = {
+  sections: [],
+  comments: {},
+  activeSection: null,
+  ws: null,
+  reconnectTimer: null,
+};
+
+// ── WebSocket ────────────────────────────────────────────────────────────
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  state.ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+  state.ws.onopen = () => {
+    document.getElementById('status').classList.remove('disconnected');
+    document.getElementById('status').title = 'Connected';
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+  };
+
+  state.ws.onclose = () => {
+    document.getElementById('status').classList.add('disconnected');
+    document.getElementById('status').title = 'Disconnected — reconnecting...';
+    state.reconnectTimer = setTimeout(connect, 2000);
+  };
+
+  state.ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.type === 'plan') {
+      document.getElementById('title').textContent = msg.filename;
+      renderPlan(msg.content);
+    } else if (msg.type === 'comments') {
+      state.comments = msg.comments;
+      updateCommentBadges();
+      if (state.activeSection !== null) {
+        // Re-render the active comment panel (line or mermaid node)
+        if (typeof state.activeSection === 'string' && state.activeSection.startsWith('m:')) {
+          const parts = state.activeSection.split(':');
+          const startLine = parts[1];
+          const block = document.querySelector(`.mermaid-block[data-start-line="${startLine}"]`);
+          if (block) renderCommentPanel(state.activeSection, block);
+        } else {
+          renderCommentPanel(state.activeSection);
+        }
+      }
+    } else if (msg.type === 'ai_typing') {
+      showTyping(msg.section_id, msg.typing);
+    }
+  };
+}
+
+// ── Plan rendering ───────────────────────────────────────────────────────
+function renderPlan(markdown) {
+  const lines = markdown.split('\n');
+  state.lines = lines;
+  const container = document.getElementById('content');
+  container.innerHTML = '';
+
+  let i = 0;
+  while (i < lines.length) {
+    // Check for mermaid fenced block
+    if (lines[i].trim() === '```mermaid') {
+      const startLine = i;
+      const codeLines = [];
+      i++;
+      while (i < lines.length && lines[i].trim() !== '```') {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++; // skip closing ```
+
+      const mermaidCode = codeLines.join('\n');
+      const div = document.createElement('div');
+      div.className = 'mermaid-block';
+      div.dataset.startLine = startLine;
+
+      const renderDiv = document.createElement('div');
+      renderDiv.className = 'mermaid-render';
+      div.appendChild(renderDiv);
+
+      container.appendChild(div);
+      renderMermaidBlock(renderDiv, mermaidCode, startLine);
+      continue;
+    }
+
+    // Regular line
+    const lineIdx = i;
+    const line = lines[lineIdx];
+    const div = document.createElement('div');
+    div.className = 'row';
+    div.dataset.lineId = lineIdx;
+
+    if (line.trim() === '') {
+      div.classList.add('empty-row');
+    } else {
+      const content = document.createElement('div');
+      content.className = 'row-content';
+      content.innerHTML = marked.parse(line);
+      div.appendChild(content);
+
+      const commentCount = (state.comments[lineIdx] || []).length;
+      if (commentCount > 0) {
+        div.classList.add('has-comments');
+        const badge = document.createElement('span');
+        badge.className = 'comment-count';
+        badge.textContent = commentCount;
+        div.appendChild(badge);
+      }
+
+      div.addEventListener('click', (e) => {
+        if (e.target.closest('.comment-panel') || e.target.tagName === 'A') return;
+        toggleRow(lineIdx);
+      });
+    }
+
+    container.appendChild(div);
+    i++;
+  }
+}
+
+async function renderMermaidBlock(container, code, startLine) {
+  try {
+    const id = 'mermaid-' + (mermaidCounter++);
+    const { svg } = await mermaid.render(id, code);
+    container.innerHTML = svg;
+
+    // Find all interactive elements across diagram types
+    const targets = findMermaidTargets(container);
+    targets.forEach(({el, nodeId, label}) => {
+      const commentKey = 'm:' + startLine + ':' + nodeId;
+      if ((state.comments[commentKey] || []).length > 0) {
+        el.classList.add('has-comments');
+      }
+
+      el.style.cursor = 'pointer';
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleNodeComment(startLine, nodeId, label);
+      });
+    });
+  } catch (err) {
+    container.innerHTML = '<pre style="color:var(--red);padding:12px;">Mermaid render error: ' +
+      err.message.replace(/</g, '&lt;') + '</pre>';
+  }
+}
+
+function findMermaidTargets(container) {
+  const targets = [];
+  const seen = new Set();
+
+  // Flowchart nodes: <g class="node" id="flowchart-NODEID-N">
+  container.querySelectorAll('.node').forEach(el => {
+    const id = el.id || '';
+    const match = id.match(/flowchart-(.+?)-\d+$/) || id.match(/^(.+?)-\d+$/);
+    const nodeId = match ? match[1] : id;
+    if (!nodeId || seen.has(nodeId)) return;
+    seen.add(nodeId);
+    const labelEl = el.querySelector('.nodeLabel') || el.querySelector('text') || el.querySelector('span');
+    targets.push({el, nodeId, label: labelEl ? labelEl.textContent.trim() : nodeId});
+  });
+
+  // All text elements in the SVG — actors, messages, labels
+  container.querySelectorAll('text').forEach(textEl => {
+    const label = textEl.textContent.trim();
+    if (!label) return;
+    // Deduplicate by label (top/bottom actors share text)
+    const nodeId = label.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 40);
+    if (seen.has(nodeId)) return;
+    seen.add(nodeId);
+    targets.push({el: textEl, nodeId, label});
+  });
+
+  return targets;
+}
+
+function closeActivePanel() {
+  document.querySelectorAll('.row.active, .mermaid-block.active').forEach(el => {
+    el.classList.remove('active');
+    const panel = el.querySelector('.comment-panel');
+    if (panel) panel.remove();
+    // Clear mermaid highlights
+    el.querySelectorAll('.mermaid-highlight').forEach(h => h.remove());
+    el.querySelectorAll('[data-mermaid-highlighted]').forEach(h => {
+      h.removeAttribute('data-mermaid-highlighted');
+      h.style.fill = '';
+      h.style.stroke = '';
+      h.style.strokeWidth = '';
+    });
+  });
+  state.activeSection = null;
+  state.activeNodeId = null;
+}
+
+function toggleRow(idx) {
+  const wasActive = state.activeSection === idx;
+  closeActivePanel();
+
+  if (wasActive) return;
+
+  const row = document.querySelector(`.row[data-line-id="${idx}"]`);
+  if (!row) return;
+  state.activeSection = idx;
+  row.classList.add('active');
+  renderCommentPanel(idx);
+}
+
+function toggleNodeComment(startLine, nodeId, label) {
+  const commentKey = 'm:' + startLine + ':' + nodeId;
+  const wasActive = state.activeSection === commentKey;
+  closeActivePanel();
+
+  if (wasActive) return;
+
+  state.activeSection = commentKey;
+  state.activeNodeId = nodeId;
+  const block = document.querySelector(`.mermaid-block[data-start-line="${startLine}"]`);
+  if (!block) return;
+  block.classList.add('active');
+
+  // Highlight the clicked element
+  highlightMermaidNode(block, nodeId);
+
+  renderCommentPanel(commentKey, block, label);
+}
+
+function highlightMermaidNode(block, nodeId) {
+  // Remove previous highlights
+  block.querySelectorAll('.mermaid-highlight').forEach(h => h.remove());
+  block.querySelectorAll('[data-mermaid-highlighted]').forEach(el => {
+    el.removeAttribute('data-mermaid-highlighted');
+    el.style.fill = '';
+  });
+
+  // Find the target text and highlight it
+  const targets = findMermaidTargets(block);
+  targets.forEach(({el, nodeId: nid}) => {
+    if (nid !== nodeId) return;
+    if (el.tagName === 'text') {
+      el.setAttribute('data-mermaid-highlighted', '1');
+      el.style.fill = 'var(--accent)';
+      // Add background highlight rect behind text
+      const bbox = el.getBBox();
+      const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rect.setAttribute('x', bbox.x - 4);
+      rect.setAttribute('y', bbox.y - 2);
+      rect.setAttribute('width', bbox.width + 8);
+      rect.setAttribute('height', bbox.height + 4);
+      rect.setAttribute('rx', '3');
+      rect.setAttribute('fill', 'rgba(122, 162, 247, 0.15)');
+      rect.setAttribute('stroke', 'var(--accent)');
+      rect.setAttribute('stroke-width', '1.5');
+      rect.classList.add('mermaid-highlight');
+      el.parentNode.insertBefore(rect, el);
+    } else {
+      // For g/node elements, highlight contained rects
+      el.querySelectorAll('rect, circle, polygon').forEach(shape => {
+        shape.setAttribute('data-mermaid-highlighted', '1');
+        shape.style.stroke = 'var(--accent)';
+        shape.style.strokeWidth = '2.5px';
+      });
+    }
+  });
+}
+
+function renderCommentPanel(commentKey, parentEl, nodeLabel) {
+  // If called with just a line index (legacy), find the row
+  if (parentEl === undefined) {
+    parentEl = document.querySelector(`.row[data-line-id="${commentKey}"]`);
+  }
+  if (!parentEl) return;
+
+  let panel = parentEl.querySelector('.comment-panel');
+  if (panel) panel.remove();
+
+  panel = document.createElement('div');
+  panel.className = 'comment-panel';
+  panel.addEventListener('click', e => e.stopPropagation());
+
+  // Node label header for mermaid nodes
+  if (nodeLabel) {
+    const labelHeader = document.createElement('div');
+    labelHeader.className = 'comment-node-label';
+    labelHeader.textContent = 'Node: ' + nodeLabel;
+    panel.appendChild(labelHeader);
+  }
+
+  const thread = document.createElement('div');
+  thread.className = 'comment-thread';
+
+  const comments = state.comments[commentKey] || [];
+  comments.forEach((c, ci) => {
+    thread.appendChild(createCommentEl(c, commentKey, ci));
+  });
+
+  const inputArea = document.createElement('div');
+  inputArea.className = 'comment-input-area';
+
+  const textarea = document.createElement('textarea');
+  textarea.placeholder = 'Add a comment...';
+  textarea.rows = 1;
+  textarea.addEventListener('input', () => {
+    textarea.style.height = 'auto';
+    textarea.style.height = Math.min(textarea.scrollHeight, 120) + 'px';
+  });
+  textarea.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      submitComment(commentKey, textarea);
+    }
+  });
+
+  const sendBtn = document.createElement('button');
+  sendBtn.textContent = 'Send';
+  sendBtn.addEventListener('click', () => submitComment(commentKey, textarea));
+
+  inputArea.appendChild(textarea);
+  inputArea.appendChild(sendBtn);
+
+  panel.appendChild(thread);
+  panel.appendChild(inputArea);
+  parentEl.appendChild(panel);
+
+  // Scroll thread to bottom
+  thread.scrollTop = thread.scrollHeight;
+  textarea.focus();
+}
+
+function createCommentEl(comment, sectionIdx, commentIdx) {
+  const div = document.createElement('div');
+  div.className = 'comment';
+
+  const meta = document.createElement('div');
+  meta.className = 'comment-meta';
+
+  const author = document.createElement('span');
+  author.className = 'comment-author' + (comment.author === 'AI' ? ' ai' : '');
+  author.textContent = comment.author;
+
+  const right = document.createElement('span');
+  const timeEl = document.createElement('span');
+  timeEl.className = 'comment-time';
+  timeEl.textContent = formatTime(comment.time);
+
+  const deleteBtn = document.createElement('button');
+  deleteBtn.className = 'comment-delete';
+  deleteBtn.innerHTML = '&times;';
+  deleteBtn.title = 'Delete comment';
+  deleteBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    deleteComment(sectionIdx, commentIdx);
+  });
+
+  right.appendChild(timeEl);
+  right.appendChild(deleteBtn);
+
+  meta.appendChild(author);
+  meta.appendChild(right);
+
+  const text = document.createElement('div');
+  text.className = 'comment-text';
+  text.innerHTML = marked.parseInline(comment.text);
+
+  div.appendChild(meta);
+  div.appendChild(text);
+
+  // Add action buttons for AI comments
+  if (comment.author === 'AI') {
+    const actions = document.createElement('div');
+    actions.className = 'comment-actions';
+
+    if (comment.suggestion && !comment.done) {
+      const confirmBtn = document.createElement('button');
+      confirmBtn.className = 'apply-btn';
+      confirmBtn.textContent = 'Confirm';
+      confirmBtn.title = 'Confirm this suggestion — agent will apply it';
+      confirmBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Waiting...';
+        confirmSuggestion(sectionIdx, commentIdx);
+      });
+      actions.appendChild(confirmBtn);
+    }
+
+    if (!comment.done) {
+      const resolveBtn = document.createElement('button');
+      resolveBtn.className = 'resolve-btn';
+      resolveBtn.textContent = 'Resolve';
+      resolveBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        resolveThread(sectionIdx);
+      });
+      actions.appendChild(resolveBtn);
+    }
+
+    if (comment.done) {
+      const doneTag = document.createElement('span');
+      doneTag.className = 'done-tag';
+      doneTag.textContent = 'Done';
+      actions.appendChild(doneTag);
+    }
+
+    div.appendChild(actions);
+  }
+
+  return div;
+}
+
+function showTyping(sectionIdx, isTyping) {
+  let section;
+  if (typeof sectionIdx === 'string' && sectionIdx.startsWith('m:')) {
+    const startLine = sectionIdx.split(':')[1];
+    section = document.querySelector(`.mermaid-block[data-start-line="${startLine}"]`);
+  } else {
+    section = document.querySelector(`.row[data-line-id="${sectionIdx}"]`);
+  }
+  if (!section) return;
+  const thread = section.querySelector('.comment-thread');
+  if (!thread) return;
+
+  const existing = thread.querySelector('.typing');
+  if (existing) existing.remove();
+
+  if (isTyping) {
+    const div = document.createElement('div');
+    div.className = 'typing';
+    div.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span><span class="typing-label">AI is thinking...</span>';
+    thread.appendChild(div);
+    thread.scrollTop = thread.scrollHeight;
+  }
+}
+
+function submitComment(sectionIdx, textarea) {
+  const text = textarea.value.trim();
+  if (!text) return;
+  state.ws.send(JSON.stringify({
+    type: 'comment',
+    section_id: sectionIdx,
+    text: text,
+  }));
+  textarea.value = '';
+  textarea.style.height = 'auto';
+}
+
+function deleteComment(sectionIdx, commentIdx) {
+  state.ws.send(JSON.stringify({
+    type: 'delete_comment',
+    section_id: sectionIdx,
+    comment_idx: commentIdx,
+  }));
+}
+
+function confirmSuggestion(sectionIdx, commentIdx) {
+  state.ws.send(JSON.stringify({
+    type: 'confirm_suggestion',
+    section_id: sectionIdx,
+    comment_idx: commentIdx,
+  }));
+}
+
+function resolveThread(sectionIdx) {
+  state.ws.send(JSON.stringify({
+    type: 'resolve_thread',
+    section_id: sectionIdx,
+  }));
+}
+
+function showToast(message) {
+  const existing = document.querySelector('.toast');
+  if (existing) existing.remove();
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.textContent = message;
+  document.body.appendChild(toast);
+  setTimeout(() => toast.remove(), 3000);
+}
+
+function updateCommentBadges() {
+  document.querySelectorAll('.row').forEach(el => {
+    const idx = parseInt(el.dataset.lineId);
+    const count = (state.comments[idx] || []).length;
+    el.classList.toggle('has-comments', count > 0);
+    let badge = el.querySelector('.comment-count');
+    if (count > 0) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'comment-count';
+        el.appendChild(badge);
+      }
+      badge.textContent = count;
+    } else if (badge) {
+      badge.remove();
+    }
+  });
+  updateMermaidBadges();
+  updateFilterCounts();
+  applyFilter();
+}
+
+function updateMermaidBadges() {
+  document.querySelectorAll('.mermaid-block').forEach(block => {
+    const startLine = block.dataset.startLine;
+    let totalComments = 0;
+
+    // Clear previous persistent highlights (not active selection highlights)
+    block.querySelectorAll('.mermaid-comment-marker').forEach(m => m.remove());
+
+    const targets = findMermaidTargets(block);
+    targets.forEach(({el, nodeId}) => {
+      const commentKey = 'm:' + startLine + ':' + nodeId;
+      const count = (state.comments[commentKey] || []).length;
+      const hasComments = count > 0;
+      el.classList.toggle('has-comments', hasComments);
+      if (hasComments) totalComments += count;
+
+      // Add persistent underline marker for commented text elements
+      if (hasComments && el.tagName === 'text' && state.activeNodeId !== nodeId) {
+        try {
+          const bbox = el.getBBox();
+          const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+          line.setAttribute('x1', bbox.x);
+          line.setAttribute('y1', bbox.y + bbox.height + 2);
+          line.setAttribute('x2', bbox.x + bbox.width);
+          line.setAttribute('y2', bbox.y + bbox.height + 2);
+          line.setAttribute('stroke', '#7aa2f7');
+          line.setAttribute('stroke-width', '2');
+          line.setAttribute('stroke-dasharray', '4,2');
+          line.classList.add('mermaid-comment-marker');
+          el.parentNode.insertBefore(line, el.nextSibling);
+
+          // Add small badge with count
+          const badge = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+          badge.setAttribute('x', bbox.x + bbox.width + 4);
+          badge.setAttribute('y', bbox.y + bbox.height * 0.7);
+          badge.setAttribute('font-size', '10');
+          badge.setAttribute('fill', '#7aa2f7');
+          badge.setAttribute('font-weight', '600');
+          badge.textContent = count;
+          badge.classList.add('mermaid-comment-marker');
+          el.parentNode.insertBefore(badge, el.nextSibling);
+        } catch(e) {}
+      }
+    });
+
+    block.classList.toggle('has-comments', totalComments > 0);
+
+    // Update block-level badge
+    let badge = block.querySelector('.comment-count');
+    if (totalComments > 0) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'comment-count';
+        badge.style.position = 'absolute';
+        badge.style.right = '12px';
+        badge.style.top = '8px';
+        block.appendChild(badge);
+      }
+      badge.textContent = totalComments;
+    } else if (badge) {
+      badge.remove();
+    }
+  });
+}
+
+function formatTime(ts) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+// ── Filter ────────────────────────────────────────────────────────────
+
+let activeFilter = 'all';
+
+function setFilter(filter) {
+  activeFilter = filter;
+  document.querySelectorAll('.filter-tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.filter === filter);
+  });
+  applyFilter();
+}
+
+function applyFilter() {
+  document.querySelectorAll('.row').forEach(row => {
+    if (row.classList.contains('empty-row')) {
+      // Hide empty rows when filtering to commented
+      row.style.display = activeFilter === 'commented' ? 'none' : '';
+      return;
+    }
+    const idx = parseInt(row.dataset.lineId);
+    const hasComments = (state.comments[idx] || []).length > 0;
+
+    if (activeFilter === 'all') {
+      row.style.display = '';
+    } else if (activeFilter === 'commented') {
+      row.style.display = hasComments ? '' : 'none';
+    } else if (activeFilter === 'uncommented') {
+      row.style.display = hasComments ? 'none' : '';
+    }
+  });
+
+  // Mermaid blocks: show if any node has comments (for 'commented'), hide if any has (for 'uncommented')
+  document.querySelectorAll('.mermaid-block').forEach(block => {
+    const hasComments = block.classList.contains('has-comments');
+    if (activeFilter === 'all') {
+      block.style.display = '';
+    } else if (activeFilter === 'commented') {
+      block.style.display = hasComments ? '' : 'none';
+    } else if (activeFilter === 'uncommented') {
+      block.style.display = hasComments ? 'none' : '';
+    }
+  });
+}
+
+function updateFilterCounts() {
+  let commented = 0;
+  document.querySelectorAll('.row:not(.empty-row)').forEach(row => {
+    const idx = parseInt(row.dataset.lineId);
+    if ((state.comments[idx] || []).length > 0) commented++;
+  });
+  // Include mermaid blocks with comments
+  document.querySelectorAll('.mermaid-block.has-comments').forEach(() => commented++);
+  document.getElementById('commentedCount').textContent = commented;
+}
+
+connect();
+</script>
+</body>
+</html>"""
+
+
+class PlanReviewServer:
+    """Single-file aiohttp server for interactive plan review."""
+
+    def __init__(self, plan_path: str, port: int = 0, no_tunnel: bool = False):
+        self.plan_path = Path(plan_path).resolve()
+        if not self.plan_path.exists():
+            print(f"ERROR: File not found: {self.plan_path}")
+            sys.exit(1)
+
+        self.comments_path = self.plan_path.with_suffix(
+            self.plan_path.suffix + ".comments.json"
+        )
+        self.port = port
+        self.no_tunnel = no_tunnel
+        self.clients: set[web.WebSocketResponse] = set()
+        self.last_mtime: float = 0
+        self.last_content: str = ""
+        self.comments: dict[str, list[dict]] = {}  # section_id -> [comments]
+        self.tunnel_proc: subprocess.Popen | None = None
+
+        self._load_comments()
+
+    # ── Comment key conversion ─────────────────────────────────────────────
+
+    def _comment_keys_for_js(self) -> dict:
+        """Convert comment keys for JS: numeric strings become ints, others stay as strings."""
+        result = {}
+        for k, v in self.comments.items():
+            try:
+                result[int(k)] = v
+            except ValueError:
+                result[k] = v
+        return result
+
+    # ── Comments persistence ─────────────────────────────────────────────
+
+    def _load_comments(self) -> None:
+        if self.comments_path.exists():
+            try:
+                self.comments = json.loads(self.comments_path.read_text())
+            except (json.JSONDecodeError, OSError):
+                self.comments = {}
+
+    def _save_comments(self) -> None:
+        self.comments_path.write_text(json.dumps(self.comments, indent=2))
+
+    # ── HTTP handlers ────────────────────────────────────────────────────
+
+    async def handle_index(self, request: web.Request) -> web.Response:
+        return web.Response(text=HTML_TEMPLATE, content_type="text/html")
+
+    async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.clients.add(ws)
+
+        # Send current plan
+        content = self.plan_path.read_text()
+        self.last_content = content
+        self.last_mtime = self.plan_path.stat().st_mtime
+        await ws.send_json(
+            {"type": "plan", "content": content, "filename": self.plan_path.name}
+        )
+        # Send comments
+        await ws.send_json(
+            {
+                "type": "comments",
+                "comments": self._comment_keys_for_js(),
+            }
+        )
+
+        try:
+            async for msg in ws:
+                if msg.type == 1:  # TEXT
+                    data = json.loads(msg.data)
+                    await self._handle_client_msg(data)
+                elif msg.type in (256, 258):  # CLOSE, ERROR
+                    break
+        finally:
+            self.clients.discard(ws)
+
+        return ws
+
+    async def _handle_client_msg(self, data: dict) -> None:
+        msg_type = data.get("type")
+
+        if msg_type == "comment":
+            section_id = str(data["section_id"])
+            user_text = data["text"]
+            comment = {
+                "id": str(uuid.uuid4())[:8],
+                "author": "You",
+                "text": user_text,
+                "time": time.time(),
+            }
+            self.comments.setdefault(section_id, []).append(comment)
+            self._save_comments()
+            await self._broadcast_comments()
+            # Auto-trigger AI reply
+            asyncio.create_task(self._ai_reply(section_id, user_text))
+
+        elif msg_type == "delete_comment":
+            section_id = str(data["section_id"])
+            comment_idx = data["comment_idx"]
+            comments = self.comments.get(section_id, [])
+            if 0 <= comment_idx < len(comments):
+                comments.pop(comment_idx)
+                if not comments:
+                    self.comments.pop(section_id, None)
+                self._save_comments()
+                await self._broadcast_comments()
+
+        elif msg_type == "ai_request":
+            section_id = str(data["section_id"])
+            prompt = data.get("prompt", "")
+            asyncio.create_task(self._ai_reply(section_id, prompt))
+
+        elif msg_type == "resolve_thread":
+            section_id = str(data["section_id"])
+            self.comments.pop(section_id, None)
+            self._save_comments()
+            await self._broadcast_comments()
+
+        elif msg_type == "confirm_suggestion":
+            section_id = str(data["section_id"])
+            comment = {
+                "id": str(uuid.uuid4())[:8],
+                "author": "You",
+                "text": "\u2713 Confirmed",
+                "time": time.time(),
+                "confirm": True,
+            }
+            self.comments.setdefault(section_id, []).append(comment)
+            self._save_comments()
+            await self._broadcast_comments()
+
+    async def _broadcast_comments(self) -> None:
+        payload = json.dumps(
+            {
+                "type": "comments",
+                "comments": self._comment_keys_for_js(),
+            }
+        )
+        for ws in list(self.clients):
+            try:
+                await ws.send_str(payload)
+            except Exception:
+                self.clients.discard(ws)
+
+    async def _broadcast(self, data: dict) -> None:
+        payload = json.dumps(data)
+        for ws in list(self.clients):
+            try:
+                await ws.send_str(payload)
+            except Exception:
+                self.clients.discard(ws)
+
+    # ── AI reply ─────────────────────────────────────────────────────────
+
+    async def _ai_reply(self, section_id: str, user_prompt: str) -> None:
+        # Notify typing — pass section_id as-is (string or int-like)
+        js_section_id: int | str
+        try:
+            js_section_id = int(section_id)
+        except ValueError:
+            js_section_id = section_id
+        await self._broadcast(
+            {"type": "ai_typing", "section_id": js_section_id, "typing": True}
+        )
+
+        # Build context
+        plan_content = self.last_content
+        if section_id.startswith("m:"):
+            # Mermaid node comment: "m:STARTLINE:NODEID"
+            parts = section_id.split(":", 2)
+            start_line = int(parts[1])
+            node_id = parts[2] if len(parts) > 2 else "?"
+            # Get the mermaid block code as context
+            lines = plan_content.split("\n")
+            block_lines = []
+            i = start_line + 1  # skip ```mermaid
+            while i < len(lines) and lines[i].strip() != "```":
+                block_lines.append(lines[i])
+                i += 1
+            mermaid_code = "\n".join(block_lines)
+            line_text = f"Node '{node_id}' in mermaid diagram"
+            context = f"Mermaid diagram code:\n{mermaid_code}"
+        else:
+            line_idx = int(section_id)
+            line_text = self._get_line(plan_content, line_idx)
+            context = f"Surrounding context (>>> marks the commented line):\n{self._get_context_lines(plan_content, line_idx)}"
+
+        # Existing thread
+        thread = self.comments.get(section_id, [])
+        thread_text = "\n".join(
+            f"  {c['author']}: {c['text']}" for c in thread
+        )
+
+        full_prompt = (
+            f"You are reviewing a plan document. The user commented on:\n\n"
+            f"  {line_text}\n\n"
+            f"{context}\n\n"
+            f"{'Comment thread so far:' + chr(10) + thread_text + chr(10) + chr(10) if thread_text else ''}"
+            f"User's comment: {user_prompt}\n\n"
+            f"Give a concise, helpful response. Be direct and specific."
+        )
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "claude", "--print", "-p", full_prompt,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+            reply_text = stdout.decode().strip()
+            if not reply_text:
+                reply_text = f"(AI returned no output. stderr: {stderr.decode().strip()[:200]})"
+        except FileNotFoundError:
+            reply_text = "Error: `claude` CLI not found in PATH."
+        except Exception as e:
+            reply_text = f"Error getting AI reply: {e}"
+
+        # Add AI comment
+        comment = {
+            "id": str(uuid.uuid4())[:8],
+            "author": "AI",
+            "text": reply_text,
+            "time": time.time(),
+        }
+        self.comments.setdefault(section_id, []).append(comment)
+        self._save_comments()
+
+        # Stop typing, broadcast updated comments
+        await self._broadcast(
+            {"type": "ai_typing", "section_id": js_section_id, "typing": False}
+        )
+        await self._broadcast_comments()
+
+    def _get_line(self, content: str, line_idx: int) -> str:
+        """Get a specific line from the plan content."""
+        lines = content.split("\n")
+        if 0 <= line_idx < len(lines):
+            return lines[line_idx]
+        return ""
+
+    def _get_context_lines(self, content: str, line_idx: int, radius: int = 5) -> str:
+        """Get surrounding lines for AI context."""
+        lines = content.split("\n")
+        start = max(0, line_idx - radius)
+        end = min(len(lines), line_idx + radius + 1)
+        result = []
+        for i in range(start, end):
+            marker = " >>>" if i == line_idx else "    "
+            result.append(f"{marker} {lines[i]}")
+        return "\n".join(result)
+
+    # ── File watchers ────────────────────────────────────────────────────
+
+    async def _watch_file(self) -> None:
+        while True:
+            await asyncio.sleep(1)
+            try:
+                mtime = self.plan_path.stat().st_mtime
+                if mtime != self.last_mtime:
+                    self.last_mtime = mtime
+                    content = self.plan_path.read_text()
+                    if content != self.last_content:
+                        self.last_content = content
+                        await self._broadcast(
+                            {
+                                "type": "plan",
+                                "content": content,
+                                "filename": self.plan_path.name,
+                            }
+                        )
+            except OSError:
+                pass
+
+    async def _watch_comments(self) -> None:
+        """Watch comments JSON for external changes (e.g. from subagent)."""
+        last_mtime: float = 0
+        while True:
+            await asyncio.sleep(1)
+            try:
+                if not self.comments_path.exists():
+                    continue
+                mtime = self.comments_path.stat().st_mtime
+                if mtime != last_mtime:
+                    last_mtime = mtime
+                    new_comments = json.loads(self.comments_path.read_text())
+                    if new_comments != self.comments:
+                        self.comments = new_comments
+                        await self._broadcast_comments()
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    # ── Cloudflared tunnel ───────────────────────────────────────────────
+
+    async def _start_tunnel(self, port: int) -> None:
+        import re as _re
+        import shutil
+
+        cf_path = shutil.which("cloudflared")
+
+        if not cf_path:
+            print("\n   cloudflared not found. Installing via brew...")
+            proc = await asyncio.create_subprocess_exec(
+                "brew", "install", "cloudflared",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            cf_path = shutil.which("cloudflared")
+            if not cf_path:
+                print("   Could not install cloudflared. Access the app at the local URL above.")
+                return
+
+        print(f"\n   Starting cloudflared tunnel...")
+        self.tunnel_proc = subprocess.Popen(
+            [cf_path, "tunnel", "--url", f"http://localhost:{port}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        # Read stderr in background for the tunnel URL
+        async def read_tunnel_url() -> None:
+            assert self.tunnel_proc and self.tunnel_proc.stderr
+            loop = asyncio.get_event_loop()
+            while True:
+                line = await loop.run_in_executor(
+                    None, self.tunnel_proc.stderr.readline
+                )
+                if not line:
+                    break
+                decoded = line.decode(errors="replace")
+                match = _re.search(r"https://[^\s]+\.trycloudflare\.com", decoded)
+                if match:
+                    print(f"\n   Public URL: {match.group(0)}")
+                    print(f"   Open this URL on any device to review the plan.\n")
+                    return
+
+        asyncio.create_task(read_tunnel_url())
+
+    # ── Server lifecycle ─────────────────────────────────────────────────
+
+    async def start(self) -> None:
+        app = web.Application()
+        app.router.add_get("/", self.handle_index)
+        app.router.add_get("/ws", self.handle_ws)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", self.port)
+        await site.start()
+
+        # Get actual port (if 0 was requested)
+        actual_port = site._server.sockets[0].getsockname()[1]
+        self.port = actual_port
+
+        print(f"\n🚀 Plan Review Server")
+        print(f"   File:  {self.plan_path}")
+        print(f"   Local: http://localhost:{actual_port}")
+
+        # Start file watchers
+        asyncio.create_task(self._watch_file())
+        asyncio.create_task(self._watch_comments())
+
+        # Start tunnel (unless disabled)
+        if not self.no_tunnel:
+            await self._start_tunnel(actual_port)
+
+        # Wait forever
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self.tunnel_proc:
+                self.tunnel_proc.terminate()
+            await runner.cleanup()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Interactive plan review server")
+    parser.add_argument("plan_file", help="Path to the markdown plan file")
+    parser.add_argument("--port", type=int, default=0, help="Port (0 = auto)")
+    parser.add_argument("--no-tunnel", action="store_true", help="Skip cloudflared tunnel")
+    args = parser.parse_args()
+
+    server = PlanReviewServer(args.plan_file, args.port, no_tunnel=args.no_tunnel)
+
+    loop = asyncio.new_event_loop()
+
+    def shutdown(sig, frame):
+        print("\n\nShutting down...")
+        if server.tunnel_proc:
+            server.tunnel_proc.terminate()
+        loop.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    try:
+        loop.run_until_complete(server.start())
+    except KeyboardInterrupt:
+        shutdown(None, None)
+
+
+if __name__ == "__main__":
+    main()
